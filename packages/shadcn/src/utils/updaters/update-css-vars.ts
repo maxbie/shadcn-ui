@@ -3,7 +3,7 @@ import path from "path"
 import {
   registryItemCssVarsSchema,
   registryItemTailwindSchema,
-} from "@/src/registry/schema"
+} from "@/src/schema"
 import { Config } from "@/src/utils/get-config"
 import { TailwindVersion } from "@/src/utils/get-project-info"
 import { highlighter } from "@/src/utils/highlighter"
@@ -19,12 +19,13 @@ export async function updateCssVars(
   config: Config,
   options: {
     cleanupDefaultNextStyles?: boolean
+    overwriteCssVars?: boolean
     silent?: boolean
     tailwindVersion?: TailwindVersion
     tailwindConfig?: z.infer<typeof registryItemTailwindSchema>["config"]
   }
 ) {
-  if (!config.resolvedPaths.tailwindCss) {
+  if (!config.resolvedPaths.tailwindCss || !Object.keys(cssVars ?? {}).length) {
     return
   }
 
@@ -32,6 +33,7 @@ export async function updateCssVars(
     cleanupDefaultNextStyles: false,
     silent: false,
     tailwindVersion: "v3",
+    overwriteCssVars: false,
     ...options,
   }
   const cssFilepath = config.resolvedPaths.tailwindCss
@@ -40,7 +42,7 @@ export async function updateCssVars(
     cssFilepath
   )
   const cssVarsSpinner = spinner(
-    `Updating ${highlighter.info(cssFilepathRelative)}`,
+    `Updating CSS variables in ${highlighter.info(cssFilepathRelative)}`,
     {
       silent: options.silent,
     }
@@ -50,6 +52,7 @@ export async function updateCssVars(
     cleanupDefaultNextStyles: options.cleanupDefaultNextStyles,
     tailwindVersion: options.tailwindVersion,
     tailwindConfig: options.tailwindConfig,
+    overwriteCssVars: options.overwriteCssVars,
   })
   await fs.writeFile(cssFilepath, output, "utf8")
   cssVarsSpinner.succeed()
@@ -63,16 +66,19 @@ export async function transformCssVars(
     cleanupDefaultNextStyles?: boolean
     tailwindVersion?: TailwindVersion
     tailwindConfig?: z.infer<typeof registryItemTailwindSchema>["config"]
+    overwriteCssVars?: boolean
   } = {
     cleanupDefaultNextStyles: false,
     tailwindVersion: "v3",
     tailwindConfig: undefined,
+    overwriteCssVars: false,
   }
 ) {
   options = {
     cleanupDefaultNextStyles: false,
     tailwindVersion: "v3",
     tailwindConfig: undefined,
+    overwriteCssVars: false,
     ...options,
   }
 
@@ -83,13 +89,19 @@ export async function transformCssVars(
   }
 
   if (options.tailwindVersion === "v4") {
-    plugins = [addCustomVariant({ params: "dark (&:is(.dark *))" })]
+    plugins = []
+
+    plugins.push(addCustomVariant({ params: "dark (&:is(.dark *))" }))
 
     if (options.cleanupDefaultNextStyles) {
       plugins.push(cleanupDefaultNextStylesPlugin())
     }
 
-    plugins.push(updateCssVarsPluginV4(cssVars))
+    plugins.push(
+      updateCssVarsPluginV4(cssVars, {
+        overwriteCssVars: options.overwriteCssVars,
+      })
+    )
     plugins.push(updateThemePlugin(cssVars))
 
     if (options.tailwindConfig) {
@@ -97,10 +109,6 @@ export async function transformCssVars(
       plugins.push(updateTailwindConfigAnimationPlugin(options.tailwindConfig))
       plugins.push(updateTailwindConfigKeyframesPlugin(options.tailwindConfig))
     }
-  }
-
-  if (config.tailwind.cssVariables) {
-    plugins.push(updateBaseLayerPlugin())
   }
 
   const result = await postcss(plugins).process(input, {
@@ -116,71 +124,6 @@ export async function transformCssVars(
   }
 
   return output
-}
-
-function updateBaseLayerPlugin() {
-  return {
-    postcssPlugin: "update-base-layer",
-    Once(root: Root) {
-      const requiredRules = [
-        { selector: "*", apply: "border-border outline-ring/50" },
-        { selector: "body", apply: "bg-background text-foreground" },
-      ]
-
-      let baseLayer = root.nodes.find(
-        (node): node is AtRule =>
-          node.type === "atrule" &&
-          node.name === "layer" &&
-          node.params === "base" &&
-          requiredRules.every(({ selector, apply }) =>
-            node.nodes?.some(
-              (rule): rule is Rule =>
-                rule.type === "rule" &&
-                rule.selector === selector &&
-                rule.nodes.some(
-                  (applyRule): applyRule is AtRule =>
-                    applyRule.type === "atrule" &&
-                    applyRule.name === "apply" &&
-                    applyRule.params === apply
-                )
-            )
-          )
-      ) as AtRule | undefined
-
-      if (!baseLayer) {
-        baseLayer = postcss.atRule({
-          name: "layer",
-          params: "base",
-          raws: { semicolon: true, between: " ", before: "\n" },
-        })
-        root.append(baseLayer)
-        root.insertBefore(baseLayer, postcss.comment({ text: "---break---" }))
-      }
-
-      requiredRules.forEach(({ selector, apply }) => {
-        const existingRule = baseLayer?.nodes?.find(
-          (node): node is Rule =>
-            node.type === "rule" && node.selector === selector
-        )
-
-        if (!existingRule) {
-          baseLayer?.append(
-            postcss.rule({
-              selector,
-              nodes: [
-                postcss.atRule({
-                  name: "apply",
-                  params: apply,
-                  raws: { semicolon: true, before: "\n    " },
-                }),
-              ],
-              raws: { semicolon: true, between: " ", before: "\n  " },
-            })
-          )
-        }
-      })
-    },
-  }
 }
 
 function updateCssVarsPlugin(
@@ -348,13 +291,51 @@ function addOrUpdateVars(
 }
 
 function updateCssVarsPluginV4(
-  cssVars: z.infer<typeof registryItemCssVarsSchema>
+  cssVars: z.infer<typeof registryItemCssVarsSchema>,
+  options: {
+    overwriteCssVars?: boolean
+  }
 ) {
   return {
     postcssPlugin: "update-css-vars-v4",
     Once(root: Root) {
       Object.entries(cssVars).forEach(([key, vars]) => {
-        const selector = key === "light" ? ":root" : `.${key}`
+        let selector = key === "light" ? ":root" : `.${key}`
+
+        if (key === "theme") {
+          selector = "@theme"
+          const themeNode = upsertThemeNode(root)
+          Object.entries(vars).forEach(([key, value]) => {
+            const prop = `--${key.replace(/^--/, "")}`
+            const newDecl = postcss.decl({
+              prop,
+              value,
+              raws: { semicolon: true },
+            })
+
+            const existingDecl = themeNode?.nodes?.find(
+              (node): node is postcss.Declaration =>
+                node.type === "decl" && node.prop === prop
+            )
+
+            // Only overwrite if overwriteCssVars is true
+            // i.e for registry:theme and registry:style
+            // We do not want new components to overwrite existing vars.
+            // Keep user defined vars.
+            if (options.overwriteCssVars) {
+              if (existingDecl) {
+                existingDecl.replaceWith(newDecl)
+              } else {
+                themeNode?.append(newDecl)
+              }
+            } else {
+              if (!existingDecl) {
+                themeNode?.append(newDecl)
+              }
+            }
+          })
+          return
+        }
 
         let ruleNode = root.nodes?.find(
           (node): node is Rule =>
@@ -392,9 +373,22 @@ function updateCssVarsPluginV4(
             (node): node is postcss.Declaration =>
               node.type === "decl" && node.prop === prop
           )
-          existingDecl
-            ? existingDecl.replaceWith(newDecl)
-            : ruleNode?.append(newDecl)
+
+          // Only overwrite if overwriteCssVars is true
+          // i.e for registry:theme and registry:style
+          // We do not want new components to overwrite existing vars.
+          // Keep user defined vars.
+          if (options.overwriteCssVars) {
+            if (existingDecl) {
+              existingDecl.replaceWith(newDecl)
+            } else {
+              ruleNode?.append(newDecl)
+            }
+          } else {
+            if (!existingDecl) {
+              ruleNode?.append(newDecl)
+            }
+          }
         })
       })
     },
@@ -436,10 +430,13 @@ function updateThemePlugin(cssVars: z.infer<typeof registryItemCssVarsSchema>) {
 
         if (variable === "radius") {
           const radiusVariables = {
-            sm: "calc(var(--radius) - 4px)",
-            md: "calc(var(--radius) - 2px)",
+            sm: "calc(var(--radius) * 0.6)",
+            md: "calc(var(--radius) * 0.8)",
             lg: "var(--radius)",
-            xl: "calc(var(--radius) + 4px)",
+            xl: "calc(var(--radius) * 1.4)",
+            "2xl": "calc(var(--radius) * 1.8)",
+            "3xl": "calc(var(--radius) * 2.2)",
+            "4xl": "calc(var(--radius) * 2.6)",
           }
           for (const [key, value] of Object.entries(radiusVariables)) {
             const cssVarNode = postcss.decl({
@@ -457,7 +454,7 @@ function updateThemePlugin(cssVars: z.infer<typeof registryItemCssVarsSchema>) {
             }
             themeNode?.append(cssVarNode)
           }
-          break
+          continue
         }
 
         let prop =
@@ -527,14 +524,78 @@ function addCustomVariant({ params }: { params: string }) {
         (node): node is AtRule =>
           node.type === "atrule" && node.name === "custom-variant"
       )
+
       if (!customVariant) {
+        // Find all import nodes
+        const importNodes = root.nodes.filter(
+          (node): node is AtRule =>
+            node.type === "atrule" && node.name === "import"
+        )
+
         const variantNode = postcss.atRule({
           name: "custom-variant",
           params,
           raws: { semicolon: true, before: "\n" },
         })
-        root.insertAfter(root.nodes[0], variantNode)
+
+        if (importNodes.length > 0) {
+          // Insert after the last import
+          const lastImport = importNodes[importNodes.length - 1]
+          root.insertAfter(lastImport, variantNode)
+        } else {
+          // If no imports, insert after the first node
+          root.insertAfter(root.nodes[0], variantNode)
+        }
+
         root.insertBefore(variantNode, postcss.comment({ text: "---break---" }))
+      }
+    },
+  }
+}
+
+function addCustomImport({ params }: { params: string }) {
+  return {
+    postcssPlugin: "add-custom-import",
+    Once(root: Root) {
+      const importNodes = root.nodes.filter(
+        (node): node is AtRule =>
+          node.type === "atrule" && node.name === "import"
+      )
+
+      // Find custom variant node (to ensure we insert before it).
+      const customVariantNode = root.nodes.find(
+        (node): node is AtRule =>
+          node.type === "atrule" && node.name === "custom-variant"
+      )
+
+      // Check if our specific import already exists.
+      const hasImport = importNodes.some(
+        (node) => node.params.replace(/["']/g, "") === params
+      )
+
+      if (!hasImport) {
+        const importNode = postcss.atRule({
+          name: "import",
+          params: `"${params}"`,
+          raws: { semicolon: true, before: "\n" },
+        })
+
+        if (importNodes.length > 0) {
+          // If there are existing imports, add after the last import.
+          const lastImport = importNodes[importNodes.length - 1]
+          root.insertAfter(lastImport, importNode)
+        } else if (customVariantNode) {
+          // If no imports but has custom-variant, insert before it.
+          root.insertBefore(customVariantNode, importNode)
+          root.insertBefore(
+            customVariantNode,
+            postcss.comment({ text: "---break---" })
+          )
+        } else {
+          // If no imports and no custom-variant, insert at the start.
+          root.prepend(importNode)
+          root.insertAfter(importNode, postcss.comment({ text: "---break---" }))
+        }
       }
     },
   }
@@ -739,6 +800,7 @@ export function isColorValue(value: string) {
     value.startsWith("hsl") ||
     value.startsWith("rgb") ||
     value.startsWith("#") ||
-    value.startsWith("oklch")
+    value.startsWith("oklch") ||
+    value.includes("--color-")
   )
 }

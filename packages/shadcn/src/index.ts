@@ -2,9 +2,14 @@
 import { add } from "@/src/commands/add"
 import { build } from "@/src/commands/build"
 import { diff } from "@/src/commands/diff"
+import { docs } from "@/src/commands/docs"
 import { info } from "@/src/commands/info"
 import { init } from "@/src/commands/init"
+import { mcp } from "@/src/commands/mcp"
 import { migrate } from "@/src/commands/migrate"
+import { registry } from "@/src/commands/registry"
+import { search } from "@/src/commands/search"
+import { view } from "@/src/commands/view"
 import { Command } from "commander"
 
 import packageJson from "../package.json"
@@ -15,7 +20,7 @@ process.on("SIGTERM", () => process.exit(0))
 async function main() {
   const program = new Command()
     .name("shadcn")
-    .description("add components and dependencies to your project")
+    .description("build your component library")
     .version(
       packageJson.version || "1.0.0",
       "-v, --version",
@@ -26,9 +31,14 @@ async function main() {
     .addCommand(init)
     .addCommand(add)
     .addCommand(diff)
+    .addCommand(docs)
+    .addCommand(view)
+    .addCommand(search)
     .addCommand(migrate)
     .addCommand(info)
     .addCommand(build)
+    .addCommand(mcp)
+    .addCommand(registry)
 
   program.parse()
 }

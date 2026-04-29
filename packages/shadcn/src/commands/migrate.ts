@@ -1,5 +1,7 @@
 import path from "path"
 import { migrateIcons } from "@/src/migrations/migrate-icons"
+import { migrateRadix } from "@/src/migrations/migrate-radix"
+import { migrateRtl } from "@/src/migrations/migrate-rtl"
 import { preFlightMigrate } from "@/src/preflights/preflight-migrate"
 import * as ERRORS from "@/src/utils/errors"
 import { handleError } from "@/src/utils/handle-error"
@@ -12,11 +14,20 @@ export const migrations = [
     name: "icons",
     description: "migrate your ui components to a different icon library.",
   },
+  {
+    name: "radix",
+    description: "migrate to radix-ui.",
+  },
+  {
+    name: "rtl",
+    description: "migrate your components to support RTL (right-to-left).",
+  },
 ] as const
 
 export const migrateOptionsSchema = z.object({
   cwd: z.string(),
   list: z.boolean(),
+  yes: z.boolean(),
   migration: z
     .string()
     .refine(
@@ -28,24 +39,29 @@ export const migrateOptionsSchema = z.object({
       }
     )
     .optional(),
+  path: z.string().optional(),
 })
 
 export const migrate = new Command()
   .name("migrate")
   .description("run a migration.")
   .argument("[migration]", "the migration to run.")
+  .argument("[path]", "optional path or glob pattern to migrate.")
   .option(
     "-c, --cwd <cwd>",
     "the working directory. defaults to the current directory.",
     process.cwd()
   )
   .option("-l, --list", "list all migrations.", false)
-  .action(async (migration, opts) => {
+  .option("-y, --yes", "skip confirmation prompt.", false)
+  .action(async (migration, migratePath, opts) => {
     try {
       const options = migrateOptionsSchema.parse({
         cwd: path.resolve(opts.cwd),
         migration,
+        path: migratePath,
         list: opts.list,
+        yes: opts.yes,
       })
 
       if (options.list || !options.migration) {
@@ -81,6 +97,14 @@ export const migrate = new Command()
 
       if (options.migration === "icons") {
         await migrateIcons(config)
+      }
+
+      if (options.migration === "radix") {
+        await migrateRadix(config, { yes: options.yes, path: options.path })
+      }
+
+      if (options.migration === "rtl") {
+        await migrateRtl(config, { yes: options.yes, path: options.path })
       }
     } catch (error) {
       logger.break()
